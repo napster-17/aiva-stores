@@ -67,13 +67,22 @@ export const PartnerProfileProvider = ({ children }: { children: React.ReactNode
   useEffect(() => {
     fetchProfile()
 
-    // 1. Auth Listener
+    let profileRefreshTimer: number | undefined
+
+    // Defer the profile refresh until Supabase finishes processing the auth event.
     const { data: authListener } = supabase.auth.onAuthStateChange((event, session) => {
+      window.clearTimeout(profileRefreshTimer)
+
       if (event === 'SIGNED_OUT') {
         setProfile(null)
         router.push('/partners/auth')
-      } else if (session) {
-        fetchProfile()
+        return
+      }
+
+      if (session && event !== 'INITIAL_SESSION') {
+        profileRefreshTimer = window.setTimeout(() => {
+          void fetchProfile()
+        }, 0)
       }
     })
 
@@ -97,7 +106,8 @@ export const PartnerProfileProvider = ({ children }: { children: React.ReactNode
 
     return () => {
       authListener.subscription.unsubscribe()
-      supabase.removeChannel(channel)
+      window.clearTimeout(profileRefreshTimer)
+      void supabase.removeChannel(channel)
     }
   }, [])
 

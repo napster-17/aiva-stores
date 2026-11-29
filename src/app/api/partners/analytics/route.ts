@@ -74,7 +74,89 @@ export async function GET(request: Request) {
       walkinQuery = walkinQuery.gte('created_at', from);
     }
 
-    const [onlineRes, walkinRes] = await Promise.all([onlineQuery, walkinQuery]);
+    const onlineActivityQuery = async () => {
+      if (type !== 'online') return undefined;
+
+      const orderCount = () => {
+        const query = supabase
+          .from('orders')
+          .select('id', { count: 'exact', head: true })
+          .eq('store_id', storeId);
+
+        return from ? query.gte('created_at', from) : query;
+      };
+
+      const returnCount = () => {
+        const query = supabase
+          .from('returns')
+          .select('id', { count: 'exact', head: true })
+          .eq('store_id', storeId);
+
+        return from ? query.gte('created_at', from) : query;
+      };
+
+      const [
+        totalOnlineOrders,
+        acceptedOrders,
+        deliveredOrders,
+        rejectedOrAutoFailedOrders,
+        failedOrderDeliveries,
+        totalReturns,
+        acceptedOrDeliveredReturns,
+        failedReturnDeliveries,
+        rejectedReturns,
+      ] = await Promise.all([
+        orderCount(),
+        orderCount().or(
+          'accepted_at.not.is.null,status.in.(accepted,out_for_delivery,delivered),and(status.eq.failed,out_for_delivery_at.not.is.null)',
+        ),
+        orderCount().eq('status', 'delivered'),
+        orderCount().eq('status', 'rejected'),
+        orderCount().eq('status', 'failed'),
+        returnCount(),
+        returnCount().in('status', ['approved', 'out_for_delivery', 'replaced']),
+        returnCount().eq('status', 'failed_replacement_delivery'),
+        returnCount().in('status', ['rejected', 'cannot_replace']),
+      ]);
+
+      const counts = [
+        totalOnlineOrders,
+        acceptedOrders,
+        deliveredOrders,
+        rejectedOrAutoFailedOrders,
+        failedOrderDeliveries,
+        totalReturns,
+        acceptedOrDeliveredReturns,
+        failedReturnDeliveries,
+        rejectedReturns,
+      ];
+
+      if (counts.some(({ error, count }) => error || count === null)) {
+        console.error(
+          'Could not load online analytics counts',
+          counts.map(({ error }) => error).filter(Boolean),
+        );
+        return null;
+      }
+
+      return {
+        totalOnlineOrders: totalOnlineOrders.count!,
+        acceptedOrders: acceptedOrders.count!,
+        deliveredOrders: deliveredOrders.count!,
+        rejectedOrAutoFailedOrders: rejectedOrAutoFailedOrders.count!,
+        failedOrderDeliveries: failedOrderDeliveries.count!,
+        totalReturns: totalReturns.count!,
+        acceptedOrDeliveredReturns: acceptedOrDeliveredReturns.count!,
+        failedReturnDeliveries: failedReturnDeliveries.count!,
+        rejectedReturns: rejectedReturns.count!,
+      };
+    };
+
+    const [onlineRes, walkinRes, onlineActivity] = await Promise.all([
+      onlineQuery,
+      walkinQuery,
+      onlineActivityQuery(),
+    ]);
     
     // 2. EXTRACT PRODUCT IDs & FETCH COST PRICES
     const onlineItems = (onlineRes.data || []).flatMap(o => o.order_items || []);
@@ -233,6 +315,7 @@ export async function GET(request: Request) {
     const sortedProducts = Object.values(productTally).sort((a, b) => b.qty - a.qty);
 
     return NextResponse.json({
+      ...(type === 'online' ? { onlineActivity } : {}),
       summary: {
         totalSales,
         totalOrders,
@@ -245,7 +328,6 @@ export async function GET(request: Request) {
       heatmap: hourlyDistribution, // NEW
       customers: customerStats,
       topProducts: sortedProducts.slice(0, 10),
-      leastProducts: sortedProducts.reverse().slice(0, 10),
       categories: Object.entries(categoryTally).map(([name, value]) => ({ name, value })),
       payments: Object.entries(paymentTally).map(([name, value]) => ({ name, value }))
     });

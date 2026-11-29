@@ -1,18 +1,14 @@
 //src/components/partners/PartnerNotificationsProvider.tsx
 'use client'
 
-import React, { createContext, useContext, useEffect, useMemo, useState } from 'react'
+import React, { createContext, useRef, useCallback, useContext, useEffect, useMemo, useState } from 'react'
 import { usePathname, useRouter } from 'next/navigation'
 import { Bell, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'framer-motion'
 import { createClient } from '@/lib/supabase/supabaseClient'
 import { usePartnerProfile } from '@/components/partners/PartnerProfileProvider'
 import NotificationSheet from '@/components/partners/NotificationSheet'
-import {
-  AppNotification,
-  fetchNotifications,
-  playNotificationSound,
-} from '@/lib/partners/notification-utils'
+import { AppNotification, fetchNotifications, playNotificationSound, } from '@/lib/partners/notification-utils'
 
 interface PartnerNotificationsContextValue {
   notifications: AppNotification[]
@@ -46,21 +42,28 @@ export default function PartnerNotificationsProvider({ children }: { children: R
   const [latestNotification, setLatestNotification] = useState<AppNotification | null>(null)
   const [showFloatingCard, setShowFloatingCard] = useState(false)
 
+  const partnerId = profile?.id
   const notificationCount = notifications.length
+  const refreshVersion = useRef(0)
+  const deletedNotificationIds = useRef(new Set<string>())
 
-  const refreshNotifications = async () => {
-    if (!profile?.id) {
-      setNotifications([])
-      return
-    }
+  const refreshNotifications = useCallback(async () => {
+    if (!partnerId) return
+
+    const version = ++refreshVersion.current
 
     try {
-      const data = await fetchNotifications(profile.id)
-      setNotifications(data)
+      const data = await fetchNotifications(partnerId)
+
+      if (version === refreshVersion.current) {
+        setNotifications(data.filter(item => !deletedNotificationIds.current.has(item.id)))
+      }
     } catch (error) {
-      console.error('Failed to load partner notifications:', error)
+      if (version === refreshVersion.current) {
+        console.error('Failed to load partner notifications:', error)
+      }
     }
-  }
+  }, [partnerId])
 
   const openNotifications = () => {
     setShowFloatingCard(false)
@@ -76,52 +79,95 @@ export default function PartnerNotificationsProvider({ children }: { children: R
     setShowNotifications(false)
   }
 
-  useEffect(() => {
-    refreshNotifications()
-  }, [profile?.id])
+  const openOnlineOrders = () => {
+    setShowFloatingCard(false)
+    setShowNotifications(false)
+
+    const onlineOrdersPath = '/partners/dashboard/online-orders'
+
+    if (pathname !== onlineOrdersPath) {
+      router.push(onlineOrdersPath)
+    }
+  }
 
   useEffect(() => {
-    if (!profile?.id) return
+    if (!partnerId) return
+
+    let active = true
+
+    const changes = {
+      schema: 'public',
+      table: 'app_notifications',
+      filter: `user_id=eq.${partnerId}`,
+    }
+
+    const refresh = () => {
+      if (active) void refreshNotifications()
+    }
 
     const channel = supabase
-      .channel(`partner-notifications-${profile.id}`)
+      .channel(`partner-notifications-${partnerId}`)
+      .on('postgres_changes', { ...changes, event: 'INSERT' }, (payload) => {
+        if (!active) return
+
+        const notification = payload.new as AppNotification
+        if (notification.user_id !== partnerId || notification.role !== 'partner') return
+
+        // Discard any snapshot requested before this notification arrived.
+        refreshVersion.current += 1
+        setNotifications(current => [
+          notification,
+          ...current.filter(item => item.id !== notification.id),
+        ])
+
+        setLatestNotification(notification)
+        setShowFloatingCard(true)
+        playNotificationSound()
+
+        refresh()
+      })
+      .on('postgres_changes', { ...changes, event: 'UPDATE' }, (payload) => {
+        const notification = payload.new as AppNotification
+
+        if (notification.role === 'partner') refresh()
+      })
       .on(
         'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'app_notifications',
-          filter: `user_id=eq.${profile.id}`,
-        },
-        async (payload) => {
-          const insertedNotification = payload.new as AppNotification
+        { schema: 'public', table: 'app_notifications', event: 'DELETE' },
+        (payload) => {
+          if (!active || typeof payload.old.id !== 'string') return
 
-          playNotificationSound()
-
-          setLatestNotification(insertedNotification)
-          setShowFloatingCard(true)
-
-          await refreshNotifications()
+          const deletedId = payload.old.id
+          deletedNotificationIds.current.add(deletedId)
+          setNotifications(current => current.filter(item => item.id !== deletedId))
+          setLatestNotification(current => current?.id === deletedId ? null : current)
         }
       )
-      .on(
-        'postgres_changes',
-        {
-          event: 'DELETE',
-          schema: 'public',
-          table: 'app_notifications',
-          filter: `user_id=eq.${profile.id}`,
-        },
-        async () => {
-          await refreshNotifications()
+      .subscribe((status, error) => {
+        if (!active) return
+
+        if (status === 'SUBSCRIBED') {
+          refresh()
+        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT' || status === 'CLOSED') {
+          console.warn('[Partner notifications] Realtime channel:', status, error)
         }
-      )
-      .subscribe()
+      })
+
+    refresh()
+
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === 'visible') refresh()
+    }
+
+    document.addEventListener('visibilitychange', refreshWhenVisible)
 
     return () => {
-      supabase.removeChannel(channel)
+      active = false
+      refreshVersion.current += 1
+      document.removeEventListener('visibilitychange', refreshWhenVisible)
+      void supabase.removeChannel(channel)
     }
-  }, [profile?.id, supabase])
+  }, [partnerId, refreshNotifications, supabase])
 
   useEffect(() => {
     if (!showFloatingCard) return
@@ -156,7 +202,8 @@ export default function PartnerNotificationsProvider({ children }: { children: R
             className="fixed top-6 right-6 z-[9998] w-[360px] max-w-[calc(100vw-2rem)]"
           >
             <button
-              onClick={openNotifications}
+              type="button"
+              onClick={openOnlineOrders}
               className="w-full text-left bg-white border border-orange-100 rounded-[1.75rem] shadow-[0_20px_60px_-15px_rgba(255,133,0,0.45)] overflow-hidden hover:shadow-xl transition-all"
             >
               <div className="p-4 flex items-start gap-3">
@@ -175,7 +222,7 @@ export default function PartnerNotificationsProvider({ children }: { children: R
                     {latestNotification.body}
                   </p>
                   <p className="text-[10px] font-bold text-gray-300 uppercase tracking-widest mt-3">
-                    Tap to view notifications
+                    Go to Orders
                   </p>
                 </div>
 

@@ -53,6 +53,92 @@ function Sidebar({ isHovered, setIsHovered, handleLogout, menuItems, pathname, s
   const { profile } = usePartnerProfile()
   const { notificationCount } = usePartnerNotifications()
   const [showActiveAnimation, setShowActiveAnimation] = useState(false)
+  const [supabase] = useState(createClient)
+  const [pendingWork, setPendingWork] = useState<{
+    storeId: string
+    orders: number
+    returns: number
+  } | null>(null)
+
+  const storeId = profile?.id
+  const hasPendingWork = Boolean(
+    pendingWork &&
+    pendingWork.storeId === storeId &&
+    (pendingWork.orders > 0 || pendingWork.returns > 0),
+  )
+
+  useEffect(() => {
+    if (!storeId) return
+
+    const activeStoreId = storeId
+    let controller: AbortController | null = null
+
+    async function refreshPendingWork() {
+      controller?.abort()
+      const request = new AbortController()
+      controller = request
+
+      try {
+        const response = await fetch('/api/partners/online-orders?countsOnly=1', {
+          cache: 'no-store',
+          signal: request.signal,
+        })
+
+        if (!response.ok) return
+
+        const payload = await response.json()
+        if (request.signal.aborted || payload.storeId !== activeStoreId) return
+
+        const counts = payload.pendingCounts
+        if (!counts) return
+
+        setPendingWork(previous => ({
+          storeId: activeStoreId,
+          orders: counts.orders ?? (previous?.storeId === activeStoreId ? previous.orders : 0),
+          returns: counts.returns ?? (previous?.storeId === activeStoreId ? previous.returns : 0),
+        }))
+      } catch (error) {
+        if (!request.signal.aborted) {
+          console.error('Failed to load pending dashboard work:', error)
+        }
+      }
+    }
+
+    const refresh = () => void refreshPendingWork()
+
+    refresh()
+
+    const channel = supabase
+      .channel(`partner-sidebar-pending-work-${storeId}`)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'orders',
+        filter: `store_id=eq.${storeId}`,
+      }, refresh)
+      .on('postgres_changes', {
+        event: '*',
+        schema: 'public',
+        table: 'returns',
+        filter: `store_id=eq.${storeId}`,
+      }, refresh)
+      .subscribe(status => {
+        if (status === 'SUBSCRIBED') refresh()
+      })
+
+    const timer = window.setInterval(() => {
+      if (document.visibilityState === 'visible') refresh()
+    }, 15_000)
+
+    window.addEventListener('focus', refresh)
+
+    return () => {
+      controller?.abort()
+      window.clearInterval(timer)
+      window.removeEventListener('focus', refresh)
+      void supabase.removeChannel(channel)
+    }
+  }, [storeId, supabase])
 
   // Trigger Siri-style glow when store goes online
   useEffect(() => {
@@ -196,10 +282,22 @@ function Sidebar({ isHovered, setIsHovered, handleLogout, menuItems, pathname, s
       <nav className="flex-1 px-3 space-y-2 mt-4 overflow-y-auto no-scrollbar">
         {menuItems.map((item: any, index: number) => {
           const isActive = pathname === item.href
+          const showNotificationDot =
+            item.href === '/partners/dashboard' && notificationCount > 0
+          const showPendingDot =
+            item.href === '/partners/dashboard/online-orders' && hasPendingWork
+
+          const alertLabel = showNotificationDot
+            ? `${notificationCount} ${notificationCount === 1 ? 'notification' : 'notifications'}`
+            : showPendingDot
+              ? 'orders or returns need attention'
+              : ''
+
           return (
             <Link
               key={item.name}
               href={item.disabled ? '#' : item.href}
+              aria-label={alertLabel ? `${item.name}, ${alertLabel}` : item.name}
               onClick={() => { if(!item.disabled && pathname !== item.href) setIsPageLoading(true) }}
               className={`group relative flex items-center h-12 rounded-xl transition-all duration-300 ${
                 isActive 
@@ -221,8 +319,11 @@ function Sidebar({ isHovered, setIsHovered, handleLogout, menuItems, pathname, s
               <div className="min-w-[54px] flex items-center justify-center relative">
                 <item.icon size={22} strokeWidth={isActive ? 2.5 : 2} />
 
-                {item.href === '/partners/dashboard' && notificationCount > 0 && (
-                  <span className="absolute top-0 right-2 w-2.5 h-2.5 bg-red-500 rounded-full border-2 border-white shadow-[0_0_8px_rgba(239,68,68,0.6)]" />
+                {(showNotificationDot || showPendingDot) && (
+                  <span
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -top-0.5 right-2.5 size-2.5 rounded-full bg-[#FE8C00] shadow-[0_0_0_2px_#fff,0_0_0_4px_rgba(254,140,0,0.23)]"
+                  />
                 )}
               </div>
               <AnimatePresence mode="wait">
@@ -331,13 +432,13 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
   const menuItems = [
     { name: 'Dashboard', href: '/partners/dashboard', icon: LayoutDashboard, disabled: false },
     { name: 'Walk-in Billing', href: '/partners/dashboard/walkin-billing', icon: ScanBarcode, disabled: false },
+    { name: 'Online Orders', href: '/partners/dashboard/online-orders', icon: ShoppingBag, disabled: false },
     { name: 'Inventory', href: '/partners/dashboard/products', icon: Package, disabled: false },    
     { name: 'Ledger', href: '/partners/dashboard/ledger', icon: ArrowDownUp, disabled: false },
     { name: 'Settlements', href: '/partners/dashboard/settlements', icon: Wallet, disabled: false },
     { name: 'Delivery Agents', href: '/partners/dashboard/delivery-agents', icon: Bike, disabled: false },
     { name: 'Analytics', href: '/partners/dashboard/analytics', icon: BarChart3, disabled: false },
     { name: 'Settings', href: '/partners/dashboard/settings', icon: Settings, disabled: false },
-    { name: 'Online Orders (Coming Soon)', href: '/partners/dashboard/online-orders', icon: ShoppingBag, disabled: false },
     { name: 'Store Support', href: '/partners/dashboard/support', icon: Headset, disabled: false },
   ]
 
