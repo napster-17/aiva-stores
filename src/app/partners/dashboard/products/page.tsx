@@ -19,6 +19,16 @@ import { Virtuoso } from 'react-virtuoso'
 import { buildRows } from '@/utils/buildProductRows'
 import pLimit from 'p-limit'
 
+type StockFilter = 'all' | 'out' | 'low'
+
+const LOW_STOCK_THRESHOLD = 5
+
+const STOCK_FILTER_OPTIONS = [
+  { value: 'all', label: 'All stock', dotClass: 'bg-orange-500' },
+  { value: 'out', label: 'Out of stock', dotClass: 'bg-red-500' },
+  { value: 'low', label: 'Low stock (<5)', dotClass: 'bg-amber-500' },
+] as const
+
 export default function PartnerProductManager() {
   const { profile } = usePartnerProfile()
   const [products, setProducts] = useState<any[]>([])
@@ -45,6 +55,22 @@ export default function PartnerProductManager() {
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set())
   const [searchQuery, setSearchQuery] = useState('')
   const [debouncedQuery, setDebouncedQuery] = useState('')
+  const [stockFilter, setStockFilter] = useState<StockFilter>('all')
+  const [stockMenuOpen, setStockMenuOpen] = useState(false)
+  const stockMenuTriggerRef = useRef<HTMLButtonElement>(null)
+  const stockMenuDisabled = loading || isGrouping || updatingId !== null
+  const activeStockOption =
+    STOCK_FILTER_OPTIONS.find(option => option.value === stockFilter) ??
+    STOCK_FILTER_OPTIONS[0]
+
+  useEffect(() => {
+    if (stockMenuDisabled) setStockMenuOpen(false)
+  }, [stockMenuDisabled])
+
+  const [savedStockById, setSavedStockById] = useState<
+    Map<string, number>
+  >(() => new Map())
+  const [inventoryLoadFailed, setInventoryLoadFailed] = useState(false)
 
   useEffect(() => {
     if (!addMenuOpen) return
@@ -87,19 +113,48 @@ export default function PartnerProductManager() {
     if (!profile?.id) return
     setLoading(true)
     
+    setLoading(true)
+    setInventoryLoadFailed(false)
+
+    const storeId = profile.id
+    const pageSize = 500
+
+    const fetchProductPages = async () => {
+      const fetchedProducts: any[] = []
+      let offset = 0
+
+      while (true) {
+        const { data, error } = await supabase
+          .from('products')
+          .select('*, global_categories(name), discounts(*)')
+          .eq('store_id', storeId)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: true })
+          .range(offset, offset + pageSize - 1)
+
+        if (error) return { data: null, error }
+        if (!data?.length) return { data: fetchedProducts, error: null }
+
+        fetchedProducts.push(...data)
+        offset += data.length
+      }
+    }
+
     const [prodRes, catRes] = await Promise.all([
-      supabase
-        .from('products')
-        .select('*, global_categories(name), discounts(*)')
-        .eq('store_id', profile.id)
-        .order('created_at', { ascending: false }),
+      fetchProductPages(),
       supabase
         .from('global_categories')
         .select('name, image_url')
         .order('name', { ascending: true })
     ])
-    if (!prodRes.error) {
-      const fetchedProducts = prodRes.data || []
+
+    if (prodRes.error) {
+      setInventoryLoadFailed(true)
+      toast.error('Could not load the full inventory. Please try again.')
+    }
+
+    if (prodRes.data) {
+      const fetchedProducts = prodRes.data
       // Resolve barcodes for inventory items that don't have
       // their own barcode stored in products.barcode.
       const missingGlobalIds = Array.from(
@@ -173,14 +228,18 @@ export default function PartnerProductManager() {
       }))
 
       setProducts(resolvedProducts)
-
-      // Preserve existing automatic parent expansion.
-      const parentIds = resolvedProducts
-        .filter(p =>
-          resolvedProducts.some( child => child.parent_product_id === p.id )
+      setSavedStockById(
+        new Map<string, number>(
+          resolvedProducts.map(p => [p.id, Number(p.stock_quantity ?? 0)])
         )
-        .map(p => p.id)
-      setExpandedParents(new Set(parentIds))
+      )
+
+      const parentIds = new Set<string>(
+        resolvedProducts
+          .map(p => p.parent_product_id)
+          .filter((id): id is string => typeof id === 'string')
+      )
+      setExpandedParents(parentIds)
     }
     if (!catRes.error) {
       setCategories([{ name: 'All', image_url: null }, ...catRes.data])
@@ -209,6 +268,8 @@ export default function PartnerProductManager() {
   }
 
   const handleUpdateField = (id: string, field: string, value: any) => {
+    if (updatingId === 'bulk') return
+
     if (selectedIds.size > 0) {
       toast.error('Please deselect items before making edits');
       return;
@@ -285,16 +346,48 @@ export default function PartnerProductManager() {
             })
 
             if (!res.ok) throw new Error('Chunk failed')
+
+            return payload
           })
         )
       }
 
-      await Promise.all(tasks)
+      const results = await Promise.allSettled(tasks)
+      const savedProducts = results.flatMap(result =>
+        result.status === 'fulfilled' ? result.value : []
+      )
 
-      toast.success(`Updated ${productsToUpdate.length} products`)
-      setEditedIds(new Set())
+      if (savedProducts.length > 0) {
+        setSavedStockById(previous => {
+          const next = new Map(previous)
+          for (const product of savedProducts) {
+            next.set(product.id, product.stock_quantity)
+          }
+          return next
+        })
+
+        setEditedIds(previous => {
+          const next = new Set(previous)
+          for (const product of savedProducts) {
+            next.delete(product.id)
+          }
+          return next
+        })
+      }
+
+      const failedCount = productsToUpdate.length - savedProducts.length
+
+      if (failedCount === 0) {
+        toast.success(`Updated ${savedProducts.length} products`)
+      } else if (savedProducts.length > 0) {
+        toast.error(
+          `Saved ${savedProducts.length} products. ${failedCount} still need saving.`
+        )
+      } else {
+        toast.error('Bulk update failed. Your edits are still available.')
+      }
     } catch {
-      toast.error('Bulk update failed')
+      toast.error('Bulk update failed. Your edits are still available.')
     } finally {
       setUpdatingId(null)
     }
@@ -481,20 +574,34 @@ export default function PartnerProductManager() {
     })
   }, [products])
 
+  const stockFilterActive = stockFilter !== 'all'
+
   const filteredProducts = React.useMemo(() => {
     let result = [...products];
 
+    if (stockFilter !== 'all') {
+      result = result.filter(product => {
+        const stock = savedStockById.get(product.id) ?? 0
+
+        return stockFilter === 'out'
+          ? stock <= 0
+          : stock > 0 && stock < LOW_STOCK_THRESHOLD
+      })
+    }
+
     if (debouncedQuery) {
 
-      const searchResults = fuse.search(debouncedQuery).map(r => r.item);
-      const resultIds = new Set(searchResults.map(r => r.id));
-      
-      result = products.filter(p => {
-        if (resultIds.has(p.id)) return true;
-        if (p.parent_product_id && resultIds.has(p.parent_product_id)) return true;
-        if (products.some(child => child.parent_product_id === p.id && resultIds.has(child.id))) return true;
-        return false;
-      });
+      const searchResults = fuse.search(debouncedQuery).map(r => r.item)
+      const resultIds = new Set(searchResults.map(product => product.id))
+      const parentsOfMatches = new Set(
+        searchResults.map(product => product.parent_product_id).filter(Boolean)
+      )
+
+      result = result.filter(product =>
+        resultIds.has(product.id) ||
+        resultIds.has(product.parent_product_id) ||
+        (!stockFilterActive && parentsOfMatches.has(product.id))
+      )
 
       // Priority Sorting: Exact matches first
       const query = debouncedQuery.toLowerCase();
@@ -532,54 +639,73 @@ export default function PartnerProductManager() {
       if (catA !== catB) return catA.localeCompare(catB);
       return a.name.localeCompare(b.name);
     });
-  }, [debouncedQuery, products]);
+  }, [debouncedQuery, fuse, products, savedStockById, stockFilter, stockFilterActive])
 
-  const topLevelProducts = filteredProducts.filter(p => !p.parent_product_id)
+  const isUnfilteredSearch = Boolean(debouncedQuery) && !stockFilterActive
 
-  const groupedProducts = React.useMemo(() => {
-    // When searching, we create a dummy "Search Results" group to maintain priority sorting
-    if (debouncedQuery) {
-      return { "Search Results": topLevelProducts };
-    }
-
-    return topLevelProducts.reduce((acc: Record<string, any[]>, product) => {
-      const categoryName = product.global_categories?.name || 'Uncategorized';
-      if (!acc[categoryName]) acc[categoryName] = [];
-      acc[categoryName].push(product);
-      return acc;
-    }, {});
-  }, [topLevelProducts, debouncedQuery]);
-
-  const allCategoryNames = React.useMemo(() => {
-    return Object.keys(groupedProducts).sort((a, b) => a.localeCompare(b));
-  }, [groupedProducts]);
+  const sidebarCategoryNames = React.useMemo(() => {
+    return new Set<string>(
+      products
+        .filter(product => stockFilterActive || !product.parent_product_id)
+        .map(product => product.global_categories?.name || 'Uncategorized')
+    )
+  }, [products, stockFilterActive])
 
   useEffect(() => {
-    if (activeCategory !== 'All' && !allCategoryNames.includes(activeCategory)) {
+    if (
+      !loading &&
+      !inventoryLoadFailed &&
+      activeCategory !== 'All' &&
+      !sidebarCategoryNames.has(activeCategory)
+    ) {
       setActiveCategory('All')
     }
-  }, [allCategoryNames, activeCategory])
+  }, [activeCategory, inventoryLoadFailed, loading, sidebarCategoryNames])
 
-  const displayCategories = debouncedQuery
-    ? ["Search Results"] 
-    : (activeCategory === 'All' ? allCategoryNames : allCategoryNames.filter(cat => cat === activeCategory));
+  const groupedProducts = React.useMemo(() => {
+    const listProducts = stockFilterActive
+      ? filteredProducts
+      : filteredProducts.filter(product => !product.parent_product_id)
+
+    if (isUnfilteredSearch) {
+      return { 'Search Results': listProducts }
+    }
+
+    return listProducts.reduce((groups: Record<string, any[]>, product) => {
+      const category = product.global_categories?.name || 'Uncategorized'
+      if (!groups[category]) groups[category] = []
+      groups[category].push(product)
+      return groups
+    }, {})
+  }, [filteredProducts, isUnfilteredSearch, stockFilterActive])
 
   const rows = React.useMemo(() => {
+    const displayCategories = Object.keys(groupedProducts)
+      .filter(category =>
+        isUnfilteredSearch || activeCategory === 'All' || category === activeCategory
+      )
+      .sort((a, b) => a.localeCompare(b))
+
     return buildRows({
       groupedProducts,
-      allProducts: products,
+      allProducts: stockFilterActive ? [] : products,
       expandedParents,
       displayCategories,
-    });
-  }, [groupedProducts, products, expandedParents, displayCategories]);
-
+    })
+  }, [activeCategory, expandedParents, groupedProducts, isUnfilteredSearch, products, stockFilterActive])
   const visibleProductIds = React.useMemo(() => {
     return rows
       .filter(r => r.type === 'product')
       .map(r => r.product.id)
   }, [rows])
 
-  const isSearchEmpty = debouncedQuery && filteredProducts.length === 0
+  const emptyInventoryMessage = products.length === 0
+    ? 'Your inventory is empty.'
+    : stockFilter === 'out'
+      ? 'No out-of-stock products match your filters.'
+      : stockFilter === 'low'
+        ? 'No low-stock products match your filters.'
+        : 'No products found.'
 
   return (
     <div className="max-w-7xl mx-auto space-y-6">
@@ -813,7 +939,7 @@ export default function PartnerProductManager() {
         <aside className="w-52 flex-shrink-0 flex flex-col sticky top-6 h-[calc(100vh-120px)] z-30">
           <div className="bg-white/80 backdrop-blur-md rounded-3xl py-4 flex flex-col gap-1 border border-gray-100 shadow-xl max-h-full overflow-y-auto custom-scrollbar">
             {categories
-              .filter(cat => cat.name === 'All' || allCategoryNames.includes(cat.name))
+              .filter(cat => cat.name === 'All' || sidebarCategoryNames.has(cat.name))
               .map((cat) => (
               <button
                 key={cat.name}
@@ -857,6 +983,94 @@ export default function PartnerProductManager() {
         </aside>
 
         <div className="flex-1 min-w-0 bg-white rounded-2xl shadow-sm border border-gray-100 overflow-auto">
+          <div className="flex items-center border-b border-orange-100 bg-orange-50/40 px-4 py-2.5">
+            <div
+              className="relative z-30"
+              onBlur={event => {
+                if (!event.currentTarget.contains(event.relatedTarget)) {
+                  setStockMenuOpen(false)
+                }
+              }}
+              onKeyDown={event => {
+                if (event.key === 'Escape' && stockMenuOpen) {
+                  event.preventDefault()
+                  event.stopPropagation()
+                  setStockMenuOpen(false)
+                  stockMenuTriggerRef.current?.focus()
+                }
+              }}
+            >
+              <button
+                ref={stockMenuTriggerRef}
+                type="button"
+                aria-label={`Stock filter: ${activeStockOption.label}`}
+                aria-expanded={stockMenuOpen}
+                aria-controls="inventory-stock-options"
+                disabled={stockMenuDisabled}
+                onClick={() => setStockMenuOpen(open => !open)}
+                className={`inline-flex h-10 items-center gap-2.5 rounded-xl border px-3 text-sm font-semibold shadow-sm transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-orange-400 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 ${
+                  stockMenuOpen || stockFilterActive
+                    ? 'border-orange-300 bg-orange-100 text-orange-900'
+                    : 'border-orange-200 bg-orange-50 text-orange-800 hover:border-orange-300 hover:bg-orange-100'
+                }`}
+              >
+                <Package size={17} className="shrink-0 text-orange-600" aria-hidden="true" />
+                <span>{activeStockOption.label}</span>
+                <ChevronDown
+                  size={15}
+                  aria-hidden="true"
+                  className={`ml-1 shrink-0 text-orange-600 transition-transform ${
+                    stockMenuOpen ? 'rotate-180' : ''
+                  }`}
+                />
+              </button>
+
+              <div
+                id="inventory-stock-options"
+                hidden={!stockMenuOpen}
+                role="group"
+                aria-label="Stock filter options"
+                className="absolute left-0 top-full mt-2 w-52 rounded-2xl border border-orange-100 bg-white p-1.5 shadow-xl shadow-orange-950/10"
+              >
+                {STOCK_FILTER_OPTIONS.map(option => {
+                  const isActive = stockFilter === option.value
+
+                  return (
+                    <button
+                      key={option.value}
+                      type="button"
+                      aria-pressed={isActive}
+                      onClick={() => {
+                        if (!isActive) {
+                          setStockFilter(option.value)
+                          setSelectedIds(new Set())
+                        }
+
+                        setStockMenuOpen(false)
+                        stockMenuTriggerRef.current?.focus()
+                      }}
+                      className={`flex w-full items-center gap-2.5 rounded-xl px-3 py-2.5 text-left text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-orange-400 ${
+                        isActive
+                          ? 'bg-orange-100 text-orange-900'
+                          : 'text-gray-700 hover:bg-orange-50 hover:text-orange-900'
+                      }`}
+                    >
+                      <span
+                        aria-hidden="true"
+                        className={`h-2 w-2 shrink-0 rounded-full ${option.dotClass}`}
+                      />
+                      <span className="flex-1">{option.label}</span>
+                      {isActive && (
+                        <span aria-hidden="true" className="font-bold text-orange-700">
+                          ✓
+                        </span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          </div>
           <table className="w-full text-left border-collapse table-fixed">
             <colgroup>
               <col style={{ width: '50px' }}/>{/* checkbox */}
@@ -880,7 +1094,7 @@ export default function PartnerProductManager() {
                     className="rounded border-gray-300 text-orange-600 focus:ring-orange-500 cursor-pointer disabled:opacity-30"
                     checked={ visibleProductIds.length > 0 && visibleProductIds.every(id => selectedIds.has(id))}
                     onChange={toggleSelectAll}
-                    disabled={editedIds.size > 0}
+                    disabled={loading || inventoryLoadFailed || editedIds.size > 0 || visibleProductIds.length === 0}
                   />
                 </th>
                 <th className="p-4 font-bold text-gray-600 text-xs uppercase tracking-wider">Product Information</th>
@@ -894,21 +1108,31 @@ export default function PartnerProductManager() {
                 <tr>
                   <td colSpan={6} className="p-0">
                     <div style={{ height: '80vh' }}>
-                      {isSearchEmpty ? (
-                        <div className="h-full flex flex-col items-center justify-center text-center">
-                          <div className="bg-gray-50 w-20 h-20 rounded-full flex items-center justify-center mb-4">
-                            <PackageX className="w-10 h-10 text-gray-300" />
+                      {inventoryLoadFailed ? (
+                        <div className="flex h-full flex-col items-center justify-center gap-3 px-4 text-center">
+                          <p className="font-semibold text-gray-600">Could not load inventory.</p>
+                          <Button variant="outline" onClick={fetchInventory}>
+                            Try again
+                          </Button>
+                        </div>
+                      ) : loading && products.length === 0 ? (
+                        <div role="status" className="flex h-full items-center justify-center gap-2 text-sm text-gray-500">
+                          <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                          Loading inventory…
+                        </div>
+                      ) : visibleProductIds.length === 0 ? (
+                        <div className="flex h-full flex-col items-center justify-center px-4 text-center">
+                          <div className="mb-4 flex h-20 w-20 items-center justify-center rounded-full bg-gray-50">
+                            <PackageX className="h-10 w-10 text-gray-300" aria-hidden="true" />
                           </div>
-                          <p className="text-gray-600 font-semibold">
-                            No products found
-                          </p>
-                          <p className="text-gray-400 text-sm mt-1">
-                            Try a different search term
-                          </p>
+                          <p className="font-semibold text-gray-600">{emptyInventoryMessage}</p>
                         </div>
                       ) : (
                         <Virtuoso
                           data={rows}
+                          computeItemKey={(_, row) =>
+                            row.type === 'category' ? `category:${row.category}` : row.product.id
+                          }
                           itemContent={(index, row) => {
                             if (row.type === 'category') {
                               return (
@@ -937,7 +1161,8 @@ export default function PartnerProductManager() {
                                   <ProductRow
                                     product={row.product}
                                     allProducts={products}
-                                    isChild={row.isChild}
+                                    isChild={stockFilterActive ? Boolean(row.product.parent_product_id) : row.isChild}
+                                    showGroupControls={!stockFilterActive}
                                     expandedParents={expandedParents}
                                     selectedIds={selectedIds}
                                     editedIds={editedIds}
@@ -964,14 +1189,6 @@ export default function PartnerProductManager() {
                 </tr>
               </tbody>
           </table>
-          {products.length === 0 && !loading && (
-            <div className="p-20 text-center">
-              <div className="bg-gray-50 w-20 h-20 rounded-full flex items-center justify-center mx-auto mb-4">
-                <Package className="w-10 h-10 text-gray-300" />
-              </div>
-              <p className="text-gray-500 font-medium">Your inventory is empty.</p>
-            </div>
-          )}
         </div>
       </div>
 
@@ -1039,11 +1256,12 @@ export default function PartnerProductManager() {
           <div className="h-8 w-px bg-gray-100" />
           
           <div className="flex items-center gap-2">
-            <Button 
-              variant="ghost" 
+            <Button
+              variant="ghost"
+              disabled={updatingId === 'bulk'}
               onClick={() => {
-                setEditedIds(new Set());
-                fetchInventory();
+                setEditedIds(new Set())
+                fetchInventory()
               }}
               className="text-gray-500 hover:text-gray-700 hover:bg-gray-50 h-9 px-4 text-xs font-bold"
             >

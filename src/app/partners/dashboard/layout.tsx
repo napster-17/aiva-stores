@@ -238,10 +238,11 @@ function Sidebar({ isHovered, setIsHovered, handleLogout, menuItems, pathname, s
             className="min-w-[48px] h-12 relative rounded-[12px] p-[2px] bg-gradient-to-tr from-orange-400 to-orange-100 shadow-sm"
           >
             <div className="relative w-full h-full rounded-[10px] overflow-hidden bg-white">
-              <Image 
-                src={profile?.banner_url || '/assets/store_fallback.jpg'} 
-                alt={profile?.store_name || 'Store Banner'} 
+              <Image
+                src={profile?.banner_url?.trim() || '/assets/avatar-placeholder.png'}
+                alt={profile?.store_name || 'Store profile'}
                 fill
+                sizes="48px"
                 className="object-cover"
               />
             </div>

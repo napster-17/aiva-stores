@@ -218,16 +218,12 @@ export default function StoreSettings() {
 
       {/* Banner*/}
       <section className="relative aspect-[21/7] rounded-[2.5rem] bg-gray-900 overflow-hidden border-4 border-white shadow-2xl group">
-        {formData.banner_url ? (
-          <>
-            <img src={formData.banner_url} alt="Banner" className="w-full h-full object-cover opacity-70 transition-transform duration-700 group-hover:scale-105" />
-            <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent" />
-          </>
-        ) : (
-          <div className="flex items-center justify-center h-full text-gray-500 bg-gray-100">
-            <ImageIcon size={48} className="opacity-20" />
-          </div>
-        )}
+        <img
+          src={formData.banner_url?.trim() || '/assets/store_banner_fallback.jpg'}
+          alt=""
+          className="w-full h-full object-cover opacity-70 transition-transform duration-700 group-hover:scale-105"
+        />
+        <div className="absolute inset-0 bg-gradient-to-t from-black/90 via-black/20 to-transparent" />
         
         <div className="absolute bottom-10 left-10 right-10 flex flex-col md:flex-row justify-between items-start md:items-end gap-6">
           <div className="text-white flex-1 w-full max-w-xl">

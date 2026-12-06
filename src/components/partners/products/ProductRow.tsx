@@ -10,6 +10,7 @@ interface ProductRowProps {
   product: any
   allProducts: any[]
   isChild?: boolean
+  showGroupControls?: boolean
   expandedParents: Set<string>
   selectedIds: Set<string>
   editedIds: Set<string>
@@ -30,6 +31,7 @@ export const ProductRow = React.memo(({
   product: p,
   allProducts,
   isChild = false,
+  showGroupControls = true,
   expandedParents,
   selectedIds,
   editedIds,
@@ -46,12 +48,9 @@ export const ProductRow = React.memo(({
   onDelete
 }: ProductRowProps) => {
   const hasChildren = React.useMemo(() => {
-    if (isChild) return false
-    for (const child of allProducts) {
-        if (child.parent_product_id === p.id) return true
-    }
-    return false
-  }, [allProducts, p.id, isChild])
+    if (isChild || !showGroupControls) return false
+    return allProducts.some(child => child.parent_product_id === p.id)
+  }, [allProducts, p.id, isChild, showGroupControls])
   const isExpanded = expandedParents.has(p.id)
   const isOutOfStock = Number(p.stock_quantity) <= 0
   const isSelected = selectedIds.has(p.id)
@@ -156,7 +155,7 @@ export const ProductRow = React.memo(({
             <span className="text-[10px] text-gray-400 font-bold uppercase">Stock</span>
             <Input 
               type="number" 
-              value={p.stock_quantity} 
+              value={p.stock_quantity ?? 0}
               className="h-9 w-24 border-gray-200 bg-gray-50 focus:bg-white"
               onChange={(e) => onUpdateField(p.id, 'stock_quantity', e.target.value)}
             />
@@ -222,7 +221,7 @@ export const ProductRow = React.memo(({
 
         <td className="p-4 text-right">
           <div className="flex justify-end items-center gap-2">
-            {isGrouping && groupParentId !== p.id && !isChild && (
+            {showGroupControls && isGrouping && groupParentId !== p.id && !isChild && (
               <Button 
                 variant="outline" size="sm" 
                 className="text-orange-600 border-orange-200 h-10 font-bold"
@@ -235,7 +234,7 @@ export const ProductRow = React.memo(({
               </Button>
             )}
 
-            {isChild && (
+            {showGroupControls && isChild && (
               <Button 
                 variant="ghost" size="icon" 
                 className="text-gray-400 hover:text-red-600 h-10 w-10 border border-transparent hover:border-red-100" 
@@ -245,7 +244,7 @@ export const ProductRow = React.memo(({
               </Button>
             )}
 
-            {!isGrouping && !isChild && (
+            {showGroupControls && !isGrouping && !isChild && (
               <Button 
                 variant="ghost" size="icon" 
                 className="text-blue-500 hover:bg-blue-50 h-10 w-10 border border-blue-50" 
